@@ -3,8 +3,10 @@ import pandas as pd
 import requests
 import os
 from datetime import datetime
+from tqdm import tqdm
 
 REFERENCE_DATE_STR = "2026-10-15"
+LAST_FETCH_DATE = datetime(2026, 12, 15)
 TEAM_PATH = "team_selection"
 CACHE_PATH = "cache_epss"
 DATA_PATH = "all_cves"  
@@ -21,7 +23,7 @@ if not os.path.exists(CACHE_PATH):
 
 def fetch_historical_data(cve_list, start_date=REFERENCE_DATE_STR):
     start = datetime.strptime(start_date, "%Y-%m-%d")
-    end = datetime.today()
+    end = min(datetime.today(), LAST_FETCH_DATE)
     count_save = 0
 
     for single_date in pd.date_range(start, end):
@@ -31,17 +33,27 @@ def fetch_historical_data(cve_list, start_date=REFERENCE_DATE_STR):
         if not os.path.exists(cache_file):
             daily_df = pd.DataFrame(columns=["cve", "epss", "percentile", "percentile_subset", "timestamp"])
             chunk_size = 100
-            for start in range(0, len(cve_list), chunk_size):
+            batches = range(0, len(cve_list), chunk_size)
+            for start in tqdm(batches, desc=f"EPSS {date_str}", unit="batch", miniters=1):
+                label = f"{date_str} batch {start // chunk_size + 1}/{len(batches)}"
                 cve_chunk = cve_list[start:start + chunk_size]
                 cve_str = ",".join(cve_chunk)
                 params = {"cve": cve_str, "date": date_str}
-                r = requests.get(URL, params=params)
-                if r.status_code == 200:
-                    tmp_df = pd.DataFrame(r.json().get("data", []))
-                    tmp_df["timestamp"] = date_str
-                    daily_df = pd.concat([daily_df, tmp_df], ignore_index=True)
-                else:
-                    print(f"Failed to fetch data for {date_str}: {r.status_code}")
+                for attempt in range(2):
+                    try:
+                        r = requests.get(URL, params=params, timeout=(5, 60))
+                        break
+                    except (requests.Timeout, requests.ConnectionError) as exc:
+                        if attempt == 1:
+                            raise RuntimeError(f"{label} failed twice") from exc
+                        tqdm.write(f"{label} - {type(exc).__name__}, retrying once")
+                r.raise_for_status()
+                rows = r.json().get("data")
+                if not rows:
+                    raise RuntimeError(f"{label} returned no EPSS data")
+                tmp_df = pd.DataFrame(rows)
+                tmp_df["timestamp"] = date_str
+                daily_df = pd.concat([daily_df, tmp_df], ignore_index=True)
             daily_df["percentile_subset"] = daily_df['epss'].rank(method='min', pct=True)
             daily_df.to_csv(cache_file, index=False)
             count_save += 1
@@ -89,6 +101,7 @@ def get_epss_history(group_files):
     df_epss_history.rename(columns={"cve": "CVE"}, inplace=True)
     df_epss_history["timestamp"] = pd.to_datetime(df_epss_history["timestamp"])
     df_epss_history["epss"] = pd.to_numeric(df_epss_history["epss"], errors="coerce")
+    df_epss_history = df_epss_history[df_epss_history["timestamp"] <= LAST_FETCH_DATE]
 
     df_selection = load_teams_selection(group_files)
     df_epss_history = pd.merge(df_epss_history, df_selection, on="CVE", how="right", validate="many_to_many")
