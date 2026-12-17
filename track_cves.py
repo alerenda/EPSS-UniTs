@@ -196,6 +196,7 @@ with tab2:
             "EPSS: Max change": "sum",
             })
         .reset_index()
+        .loc[lambda df: ~df["Team"].str.startswith("All_Stars", na=False)]
         .sort_values("EPSS: Avg change", ascending=False)
     )
 
